@@ -2,6 +2,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { TerminalManager } from "./terminal/index.js";
+import type { SandboxController } from "./sandbox/index.js";
 import { VERSION } from "./utils/version.js";
 import { registerTools } from "./tools/index.js";
 import { registerPrompts } from "./prompts/index.js";
@@ -13,6 +14,8 @@ export interface ServerOptions {
   shell?: string;
   maxSessions?: number;
   sessionIdleTimeout?: number;
+  /** An initialized sandbox; every session's shell is spawned inside it. */
+  sandboxController?: SandboxController;
 }
 
 /**
@@ -69,6 +72,7 @@ export function createServer(options: ServerOptions = {}): {
     shell: options.shell,
     maxSessions: options.maxSessions,
     sessionIdleTimeout: options.sessionIdleTimeout,
+    sandboxController: options.sandboxController,
   });
 
   const server = createServerWithManager(manager);
@@ -101,8 +105,10 @@ export async function startServer(options: ServerOptions = {}): Promise<void> {
       // The shell has NOT exited — the client detached — so report exitCode
       // null and a shutdown stop reason, not a fabricated clean exit.
       const finalized = manager.finalizeRecordings(null, "server_shutdown");
-      manager.dispose();
-      return finalized.then(() => undefined);
+      // disposeAsync() runs dispose() before its first await, then resets the
+      // sandbox if there is one.
+      const disposed = manager.disposeAsync();
+      return Promise.all([finalized, disposed]).then(() => undefined);
     },
   });
 
