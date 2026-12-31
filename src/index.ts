@@ -249,6 +249,7 @@ Sandbox Mode:
   - Network: Allow all, block all, or custom domain allowlist
 
   Without --sandbox-config, an interactive prompt lets you configure permissions.
+  With --headless there is no prompt: the default permissions apply.
 
   Example config file (~/.terminal-mcp-sandbox.json):
   {
@@ -309,12 +310,21 @@ async function main() {
   if (options.headless) {
     // Headless mode: Spawn PTY internally, serve MCP directly over stdio
     // No TTY or socket needed
+    const sandboxController = options.sandbox
+      ? await startSandbox(async () => {
+          // No TTY for the permission dialog: use the permissions it starts from.
+          console.error("[terminal-mcp] No --sandbox-config given, using the default sandbox permissions");
+          return DEFAULT_PERMISSIONS;
+        }, console.error)
+      : undefined;
+
     await startServer({
       cols: options.cols,
       rows: options.rows,
       shell: options.shell,
       maxSessions: options.maxSessions,
       sessionIdleTimeout: options.sessionIdleTimeout,
+      sandboxController,
     });
   } else if (isInteractive) {
     // Interactive mode: Shell on stdin/stdout, tool proxy on Unix socket
@@ -323,6 +333,87 @@ async function main() {
     // MCP client mode: Connect to socket, serve MCP over stdio
     await startMcpClientMode(socketPath);
   }
+}
+
+/**
+ * Check, configure and initialize the sandbox for --sandbox, or exit: a sandbox
+ * that was asked for and cannot start must never fall back to a plain shell.
+ *
+ * @param choosePermissions used when there is no --sandbox-config
+ * @param log where to report progress; headless mode owns stdout for JSON-RPC
+ */
+async function startSandbox(
+  choosePermissions: () => Promise<SandboxPermissions>,
+  log: (message: string) => void = console.log
+): Promise<SandboxController> {
+  const sandboxController = new SandboxController();
+
+  // Check platform support and dependencies BEFORE showing the modal
+  if (!sandboxController.isSupported()) {
+    console.error(
+      `[terminal-mcp] Error: Sandbox mode is not supported on platform '${sandboxController.getPlatform()}'.`
+    );
+    console.error("[terminal-mcp] Please run without the --sandbox flag.");
+    process.exit(1);
+  }
+
+  // Check the dependencies this platform needs (upstream knows the list)
+  const depCheck = await sandboxController.checkDependencies();
+  if (!depCheck.supported) {
+    console.error(`[terminal-mcp] Error: Sandbox dependencies not available.`);
+    console.error(`[terminal-mcp] Missing: ${depCheck.message}`);
+    const instructions = sandboxController.setupInstructions();
+    if (instructions.length > 0) {
+      console.error("");
+      for (const line of instructions) console.error(line);
+    }
+    console.error("");
+    console.error("Or run without the --sandbox flag.");
+    process.exit(1);
+  }
+
+  // Determine permissions
+  let permissions: SandboxPermissions;
+  if (options.sandboxConfig) {
+    try {
+      permissions = loadConfigFromFile(options.sandboxConfig);
+      log(`[terminal-mcp] Loaded sandbox config from ${options.sandboxConfig}`);
+    } catch (error) {
+      console.error(`[terminal-mcp] Failed to load sandbox config: ${error}`);
+      process.exit(1);
+    }
+  } else {
+    try {
+      permissions = await choosePermissions();
+    } catch (error) {
+      if (error instanceof Error && error.message === "cancelled") {
+        console.log("[terminal-mcp] Cancelled.");
+        process.exit(0);
+      }
+      throw error;
+    }
+  }
+
+  // Initialize sandbox
+  const status = await sandboxController.initialize(permissions);
+
+  if (status.enabled) {
+    log(`[terminal-mcp] Sandbox enabled (${status.platform})`);
+  } else {
+    // If we get here, something unexpected failed during initialization
+    console.error(`[terminal-mcp] Error: Failed to initialize sandbox: ${status.reason}`);
+    // On Windows the runtime already puts its install command in the reason;
+    // say it twice only when it did not.
+    const setupInstructions = sandboxController.setupInstructions();
+    if (setupInstructions.length > 0 && !status.reason?.includes(setupInstructions[0])) {
+      console.error("");
+      for (const line of setupInstructions) console.error(line);
+    }
+    console.error("[terminal-mcp] Please run without the --sandbox flag or fix the issue above.");
+    process.exit(1);
+  }
+
+  return sandboxController;
 }
 
 async function startInteractiveMode(socketPath: string): Promise<void> {
@@ -341,79 +432,9 @@ async function startInteractiveMode(socketPath: string): Promise<void> {
   const shell = options.shell || getDefaultShell();
 
   // Initialize sandbox if enabled
-  let sandboxController: SandboxController | undefined;
-  let sandboxEnabled = false;
-
-  if (options.sandbox) {
-    sandboxController = new SandboxController();
-
-    // Check platform support and dependencies BEFORE showing the modal
-    if (!sandboxController.isSupported()) {
-      console.error(
-        `[terminal-mcp] Error: Sandbox mode is not supported on platform '${sandboxController.getPlatform()}'.`
-      );
-      console.error("[terminal-mcp] Please run without the --sandbox flag.");
-      process.exit(1);
-    }
-
-    // Check the dependencies this platform needs (upstream knows the list)
-    const depCheck = await sandboxController.checkDependencies();
-    if (!depCheck.supported) {
-      console.error(`[terminal-mcp] Error: Sandbox dependencies not available.`);
-      console.error(`[terminal-mcp] Missing: ${depCheck.message}`);
-      const instructions = sandboxController.setupInstructions();
-      if (instructions.length > 0) {
-        console.error("");
-        for (const line of instructions) console.error(line);
-      }
-      console.error("");
-      console.error("Or run without the --sandbox flag.");
-      process.exit(1);
-    }
-
-    // Determine permissions
-    let permissions: SandboxPermissions;
-    if (options.sandboxConfig) {
-      try {
-        permissions = loadConfigFromFile(options.sandboxConfig);
-        console.log(`[terminal-mcp] Loaded sandbox config from ${options.sandboxConfig}`);
-      } catch (error) {
-        console.error(`[terminal-mcp] Failed to load sandbox config: ${error}`);
-        process.exit(1);
-      }
-    } else {
-      // Interactive permission prompt
-      try {
-        permissions = await promptForPermissions();
-      } catch (error) {
-        if (error instanceof Error && error.message === "cancelled") {
-          console.log("[terminal-mcp] Cancelled.");
-          process.exit(0);
-        }
-        throw error;
-      }
-    }
-
-    // Initialize sandbox
-    const status = await sandboxController.initialize(permissions);
-    sandboxEnabled = status.enabled;
-
-    if (status.enabled) {
-      console.log(`[terminal-mcp] Sandbox enabled (${status.platform})`);
-    } else {
-      // If we get here, something unexpected failed during initialization
-      console.error(`[terminal-mcp] Error: Failed to initialize sandbox: ${status.reason}`);
-      // On Windows the runtime already puts its install command in the reason;
-      // say it twice only when it did not.
-      const setupInstructions = sandboxController.setupInstructions();
-      if (setupInstructions.length > 0 && !status.reason?.includes(setupInstructions[0])) {
-        console.error("");
-        for (const line of setupInstructions) console.error(line);
-      }
-      console.error("[terminal-mcp] Please run without the --sandbox flag or fix the issue above.");
-      process.exit(1);
-    }
-  }
+  const sandboxController = options.sandbox
+    ? await startSandbox(promptForPermissions)
+    : undefined;
 
   // Generate startup banner
   const startupBanner = getBanner({
@@ -421,7 +442,7 @@ async function startInteractiveMode(socketPath: string): Promise<void> {
     cols,
     rows,
     shell,
-    sandboxEnabled,
+    sandboxEnabled: sandboxController !== undefined,
   });
 
   // Create terminal manager (prompt customization handled in session.ts)

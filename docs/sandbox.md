@@ -21,6 +21,23 @@ terminal-mcp --sandbox
 terminal-mcp --sandbox --sandbox-config ~/.terminal-mcp-sandbox.json
 ```
 
+## Headless Mode
+
+`--headless` applies the sandbox as well, to every session. There is no terminal to show the permission dialog in, so without `--sandbox-config` the dialog's defaults are used (credentials such as `~/.ssh` and `~/.aws` blocked, network allowed). Pass a config file to choose the permissions yourself:
+
+```json
+{
+  "mcpServers": {
+    "terminal": {
+      "command": "terminal-mcp",
+      "args": ["--headless", "--sandbox-config", "~/.terminal-mcp-sandbox.json"]
+    }
+  }
+}
+```
+
+If the config cannot be loaded or the sandbox cannot start, the server exits with an error on stderr instead of running unsandboxed.
+
 ## Interactive Permission Dialog
 
 When you run `terminal-mcp --sandbox` without a config file, an interactive TUI dialog lets you configure permissions:
